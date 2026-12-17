@@ -25,7 +25,8 @@ if prompt is not None:
         # 빈 입력·너무 긴 입력은 기록에 남기지 않고 안내만 한다
         st.warning(error)
     else:
-        result = backend.handle_inquiry(prompt)
+        with st.spinner("답변 작성 중..."):
+            result = backend.handle_inquiry(prompt)
         # 고객 문의는 마스킹된 문장만 저장한다
         st.session_state.messages.append({
             "role": "user",

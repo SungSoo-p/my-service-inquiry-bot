@@ -1,18 +1,24 @@
 """데이터 처리 모듈.
 
-입력 검사, 개인정보 마스킹, mock_ai 호출, 응답 해석, 통계·CSV 변환을 맡는다.
+입력 검사, 개인정보 마스킹, mock_ai 호출(오류·지연·빈 응답 방어), 통계·CSV 변환을 맡는다.
 화면(Streamlit) 코드는 넣지 않는다.
 """
 
 import csv
 import io
 import re
+from concurrent.futures import ThreadPoolExecutor
 
 import mock_ai
 
 CATEGORIES = ["배송", "환불", "교환", "기타"]
 MASK = "***"
-MAX_LENGTH = 500  # 문의 길이 제한 (AI 비용·오입력 방지)
+MAX_LENGTH = 500            # 문의 길이 제한 (AI 비용·오입력 방지)
+AI_TIMEOUT_SECONDS = 5      # 이 시간 안에 답이 안 오면 오류 안내를 보여 준다
+DEFAULT_DELAY = 0.5         # mock AI 응답 지연 (실제 AI 같은 느낌)
+
+ERROR_ANSWER = "일시적인 오류로 답변을 만들지 못했습니다. 잠시 후 다시 시도해 주세요."
+EMPTY_ANSWER = "답변을 만들지 못했습니다. 다시 시도해 주세요."
 
 # 개인정보 패턴 (이메일 → 카드번호 → 전화번호 → 주문번호 순서로 가린다)
 EMAIL_RE = re.compile(r"[\w.+-]+@[\w-]+(\.[\w-]+)+")
@@ -20,16 +26,11 @@ CARD_RE = re.compile(r"(?<!\d)\d{4}[- ]\d{4}[- ]\d{4}[- ]\d{4}(?!\d)")
 PHONE_RE = re.compile(r"(?<!\d)01[016789][-\s]?\d{3,4}[-\s]?\d{4}(?!\d)")
 ORDER_RE = re.compile(r"(?<!\d)\d{8,}(?!\d)")  # 8자리 이상 숫자는 주문번호로 본다
 
-# mock_ai 응답 형식: "[분류][이관] 답변 (근거: 규정)"  ([이관]과 근거는 없을 수 있음)
-ANSWER_RE = re.compile(
-    r"^\[(?P<category>[^\]]+)\](?P<flag>\[이관\])?\s*(?P<answer>.*?)(\s*\(근거:\s*(?P<source>[^)]+)\))?$"
-)
-
 
 def validate_inquiry(text: str) -> str:
     """입력이 처리할 수 있는지 검사한다. 문제가 있으면 안내 문구, 없으면 빈 문자열."""
     if not text or not text.strip():
-        return "문의 내용을 입력해 주세요."
+        return "질문을 입력해 주세요."
     if len(text) > MAX_LENGTH:
         return f"문의는 {MAX_LENGTH}자 이하로 입력해 주세요. (현재 {len(text)}자)"
     return ""
@@ -42,32 +43,47 @@ def mask_pii(text: str) -> str:
     return text
 
 
-def parse_answer(raw: str) -> dict:
-    """mock_ai 응답 문자열을 분류·답변·근거·이관 여부로 나눈다."""
-    match = ANSWER_RE.match(raw.strip())
-    if not match:
-        # 형식을 알 수 없는 응답은 임의로 믿지 않고 상담원에게 넘긴다
-        return {"category": "기타", "answer": raw, "source": "", "escalate": True}
-    category = match.group("category")
-    if category not in CATEGORIES:
-        category = "기타"
-    return {
-        "category": category,
-        "answer": match.group("answer"),
-        "source": match.group("source") or "",
-        "escalate": bool(match.group("flag")) or category == "기타",
-    }
+def _call_ai(masked: str, delay: float) -> dict:
+    """mock_ai.ask()를 시간 제한을 두고 호출한다 (너무 오래 걸리면 TimeoutError)."""
+    pool = ThreadPoolExecutor(max_workers=1)
+    future = pool.submit(mock_ai.ask, masked, delay)
+    try:
+        return future.result(timeout=AI_TIMEOUT_SECONDS)
+    finally:
+        pool.shutdown(wait=False)  # 늦게 끝나는 작업을 기다리지 않는다
 
 
-def handle_inquiry(text: str) -> dict:
-    """문의 1건 처리: 마스킹 → AI 호출 → 응답 해석.
+def handle_inquiry(text: str, delay: float = DEFAULT_DELAY) -> dict:
+    """문의 1건 처리: 마스킹 → AI 호출 → 응답 정리.
 
-    원문은 돌려주지 않는다 (마스킹된 문장만 기록에 남긴다).
+    AI가 예외를 내거나, 너무 오래 걸리거나, 빈 응답을 줘도 앱이 멈추지 않고
+    안내 문구와 함께 상담원 이관으로 처리한다. 원문은 돌려주지 않는다.
     """
-    masked = mask_pii(text.strip())
-    result = parse_answer(mock_ai.ask(masked))
-    result["masked"] = masked
-    result["was_masked"] = masked != text.strip()
+    original = text.strip()
+    masked = mask_pii(original)
+    result = {
+        "category": "기타",
+        "answer": ERROR_ANSWER,
+        "source": "",
+        "escalate": True,
+        "masked": masked,
+        "was_masked": masked != original,
+    }
+    try:
+        ai = _call_ai(masked, delay)
+        answer = (ai.get("answer") or "").strip()
+        intent = ai.get("intent")
+        if not answer:
+            result["answer"] = EMPTY_ANSWER
+            return result
+        result.update(
+            category=intent if intent in CATEGORIES else "기타",
+            answer=answer,
+            source=ai.get("source") or "",
+            escalate=bool(ai.get("escalate")) or intent not in CATEGORIES or intent == "기타",
+        )
+    except Exception:  # TimeoutError, 예외, 형식 오류 모두 안내 문구로 처리
+        pass
     return result
 
 
