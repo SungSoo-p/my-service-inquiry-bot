@@ -509,3 +509,26 @@ def test_unrecognised_inquiries_always_escalate():
         result = mock_ai.ask(backend.mask_pii(text), delay=0)
         if result["intent"] == "기타":
             assert result["escalate"] is True, text
+
+
+# ══ 처음 오신 분을 위한 설명
+def test_app_first_visit_shows_open_guide_with_samples():
+    at = AppTest.from_file(APP_PATH, default_timeout=30).run()
+    assert not at.exception
+    guide = [e for e in at.expander if "처음 오셨나요" in e.label]
+    assert guide and guide[0].proto.expanded is True          # 처음에는 펼쳐져 있다
+    assert len([b for b in at.button if b.label.startswith(("🔒", "🚚", "🎟️", "👕", "🔑", "⚠️"))]) == 6
+    page_text = " ".join(m.value for m in at.markdown)
+    assert "상담원 보조 도구" in page_text and "자동으로 발송되지 않아요" in page_text
+    assert any("Mock AI" in i.value for i in at.info)         # 가짜 AI·가상 규정임을 밝힌다
+
+
+def test_app_sample_button_runs_the_inquiry_and_collapses_guide():
+    at = AppTest.from_file(APP_PATH, default_timeout=30).run()
+    [b for b in at.button if b.label.startswith("🔒")][0].click().run()
+    assert not at.exception
+    messages = at.session_state.messages
+    assert messages[0]["content"] == "환불하고 싶어요. ***로 연락 주세요"   # 예시 문의도 마스킹된다
+    assert messages[1]["category"] == "환불"
+    guide = [e for e in at.expander if "처음 오셨나요" in e.label]
+    assert guide[0].proto.expanded is False                    # 쓰기 시작하면 접힌다
