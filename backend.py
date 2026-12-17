@@ -7,8 +7,10 @@
 import csv
 import io
 import re
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 
+import eval_cases
 import mock_ai
 
 CATEGORIES = ["배송", "환불", "교환", "기타"]
@@ -16,6 +18,13 @@ MASK = "***"
 MAX_LENGTH = 500            # 문의 길이 제한 (AI 비용·오입력 방지)
 AI_TIMEOUT_SECONDS = 5      # 이 시간 안에 답이 안 오면 오류 안내를 보여 준다
 DEFAULT_DELAY = 0.5         # mock AI 응답 지연 (실제 AI 같은 느낌)
+
+# 초안 처리 상태 (자동 발송은 없고, 상담원이 승인한 초안만 발송 대상이 된다)
+STATUS_PENDING = "대기"
+STATUS_APPROVED = "승인"
+STATUS_ESCALATED = "이관"   # 이관이 필요한 초안을 담당자에게 넘기기로 확정
+STATUS_HELD = "보류"
+TARGET_ACCURACY = 0.85      # 기획안 베타 목표: 분류 정확도 85% 이상
 
 ERROR_ANSWER = "일시적인 오류로 답변을 만들지 못했습니다. 잠시 후 다시 시도해 주세요."
 EMPTY_ANSWER = "답변을 만들지 못했습니다. 다시 시도해 주세요."
@@ -87,6 +96,97 @@ def handle_inquiry(text: str, delay: float = DEFAULT_DELAY) -> dict:
     return result
 
 
+def new_message_id() -> str:
+    """대화 메시지를 구분하는 짧은 id."""
+    return uuid.uuid4().hex[:8]
+
+
+def apply_decision(messages: list, message_id: str, action: str, new_text: str = "") -> bool:
+    """상담원의 결정을 답변 초안에 반영한다. 반영했으면 True.
+
+    action: approve(승인, 이관 필요 건은 '이관') / edit_approve(수정 후 승인) / hold(보류) / reset(대기로 되돌림)
+    """
+    for message in messages:
+        if message.get("role") != "assistant" or message.get("id") != message_id:
+            continue
+        if action == "edit_approve":
+            new_text = (new_text or "").strip()
+            if not new_text:
+                return False  # 빈 답변은 승인할 수 없다
+            if new_text != message["content"]:
+                message.setdefault("original", message["content"])  # 수정 전 초안은 이력으로 남긴다
+                message["content"] = new_text
+                message["edited"] = True
+            action = "approve"
+        if action == "approve":
+            message["status"] = STATUS_ESCALATED if message.get("escalate") else STATUS_APPROVED
+        elif action == "hold":
+            message["status"] = STATUS_HELD
+        elif action == "reset":
+            message["status"] = STATUS_PENDING
+        else:
+            return False
+        return True
+    return False
+
+
+def count_status(messages: list) -> dict:
+    """초안 처리 상태별 건수 (처리 상태가 없는 기록은 '대기'로 센다)."""
+    counts = {STATUS_PENDING: 0, STATUS_APPROVED: 0, STATUS_ESCALATED: 0, STATUS_HELD: 0}
+    for message in messages:
+        if message.get("role") == "assistant":
+            counts[message.get("status", STATUS_PENDING)] += 1
+    return counts
+
+
+def adoption_rate(messages: list):
+    """초안 채택률: 승인·이관 처리된 초안 중 수정 없이 그대로 쓴 비율. 결정된 건이 없으면 None."""
+    decided = [
+        m for m in messages
+        if m.get("role") == "assistant" and m.get("status") in (STATUS_APPROVED, STATUS_ESCALATED)
+    ]
+    if not decided:
+        return None
+    return sum(1 for m in decided if not m.get("edited")) / len(decided)
+
+
+def evaluate_accuracy(cases=None) -> dict:
+    """정답이 있는 문의 목록으로 분류·이관 판단 정확도를 측정한다.
+
+    실제 서비스와 같은 경로(마스킹 → mock_ai.ask)로 돌리고, 지연은 0으로 한다.
+    """
+    cases = eval_cases.CASES if cases is None else cases
+    rows = []
+    for text, intent, escalate in cases:
+        ai = mock_ai.ask(mask_pii(text), delay=0)
+        rows.append({
+            "text": text,
+            "expected": intent, "predicted": ai["intent"],
+            "expected_escalate": escalate, "predicted_escalate": ai["escalate"],
+        })
+    total = len(rows)
+    intent_ok = sum(1 for r in rows if r["predicted"] == r["expected"])
+    escalate_ok = sum(1 for r in rows if r["predicted_escalate"] == r["expected_escalate"])
+    per_intent = {}
+    for category in CATEGORIES:
+        group = [r for r in rows if r["expected"] == category]
+        if group:
+            per_intent[category] = {
+                "total": len(group),
+                "correct": sum(1 for r in group if r["predicted"] == category),
+            }
+    return {
+        "total": total,
+        "intent_accuracy": intent_ok / total if total else 0.0,
+        "escalate_accuracy": escalate_ok / total if total else 0.0,
+        "per_intent": per_intent,
+        "wrong": [
+            r for r in rows
+            if r["predicted"] != r["expected"] or r["predicted_escalate"] != r["expected_escalate"]
+        ],
+    }
+
+
 def count_by_category(messages: list) -> dict:
     """대화 기록에서 분류별 문의 건수를 센다 (0건인 분류도 포함)."""
     counts = {category: 0 for category in CATEGORIES}
@@ -105,7 +205,7 @@ def to_csv(messages: list) -> bytes:
     """대화 기록을 CSV로 만든다 (엑셀 한글 깨짐 방지를 위해 utf-8-sig)."""
     buffer = io.StringIO()
     writer = csv.writer(buffer)
-    writer.writerow(["역할", "분류", "내용", "근거", "상담원 이관"])
+    writer.writerow(["역할", "분류", "내용", "근거", "상담원 이관", "처리 상태", "수정 여부"])
     for message in messages:
         writer.writerow([
             "고객" if message["role"] == "user" else "AI",
@@ -113,5 +213,7 @@ def to_csv(messages: list) -> bytes:
             message["content"],
             message.get("source", ""),
             "필요" if message.get("escalate") else "",
+            message.get("status", "") if message["role"] == "assistant" else "",
+            "수정됨" if message.get("edited") else "",
         ])
     return buffer.getvalue().encode("utf-8-sig")

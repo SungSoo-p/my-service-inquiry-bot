@@ -254,3 +254,167 @@ def test_app_runs_and_history_grows():
     messages = at.session_state.messages
     assert [m["role"] for m in messages] == ["user", "assistant", "user", "assistant"]  # 두 대화가 모두 남음
     assert [m["category"] for m in messages if m["role"] == "assistant"] == ["환불", "배송"]
+
+
+# ══ 분류 정확도 측정 (기획안 베타 목표: 85% 이상)
+def test_accuracy_meets_target():
+    report = backend.evaluate_accuracy()
+    assert report["total"] >= 30  # 측정에 쓰는 문의가 충분한지
+    assert report["intent_accuracy"] >= backend.TARGET_ACCURACY, report["wrong"]
+    assert report["escalate_accuracy"] >= backend.TARGET_ACCURACY, report["wrong"]
+
+
+def test_accuracy_cases_cover_every_category():
+    report = backend.evaluate_accuracy()
+    assert set(report["per_intent"]) == set(backend.CATEGORIES)
+
+
+def test_accuracy_report_lists_wrong_cases():
+    # 일부러 틀린 정답을 넣으면 틀린 문의로 보고된다
+    report = backend.evaluate_accuracy([("환불하고 싶어요", "배송", False), ("환불하고 싶어요", "환불", False)])
+    assert report["total"] == 2
+    assert report["intent_accuracy"] == 0.5
+    assert len(report["wrong"]) == 1 and report["wrong"][0]["expected"] == "배송"
+
+
+def test_accuracy_run_does_not_send_raw_pii(monkeypatch):
+    received = []
+    monkeypatch.setattr(mock_ai, "ask", lambda text, delay=0.5: received.append(text) or {"intent": "환불", "escalate": False})
+    backend.evaluate_accuracy([("환불해 주세요 010-1234-5678", "환불", False)])
+    assert "5678" not in received[0]
+
+
+# ══ 배송지 변경·다른 상품 (정확도 측정에서 찾아 고친 오분류)
+def test_address_change_is_delivery_and_escalated():
+    result = handle("배송지를 다른 주소로 바꾸고 싶어요")
+    assert result["category"] == "배송"
+    assert result["escalate"] is True
+    assert result["source"] == "이관 기준: 배송지 변경"
+
+
+def test_wrong_item_received_is_exchange():
+    result = handle("다른 상품이 왔어요")
+    assert result["category"] == "교환" and result["escalate"] is True
+
+
+# ══ 상담원 승인 (apply_decision)
+def make_draft(escalate=False, content="수령 후 7일 안에 신청할 수 있습니다."):
+    return {"id": "m1", "role": "assistant", "content": content, "category": "환불",
+            "source": "환불 정책 1조", "escalate": escalate, "status": backend.STATUS_PENDING, "edited": False}
+
+
+def test_approve_sets_status():
+    messages = [make_draft()]
+    assert backend.apply_decision(messages, "m1", "approve") is True
+    assert messages[0]["status"] == backend.STATUS_APPROVED
+
+
+def test_approve_of_escalated_draft_becomes_escalation():
+    messages = [make_draft(escalate=True)]
+    backend.apply_decision(messages, "m1", "approve")
+    assert messages[0]["status"] == backend.STATUS_ESCALATED
+
+
+def test_hold_and_reset():
+    messages = [make_draft()]
+    backend.apply_decision(messages, "m1", "hold")
+    assert messages[0]["status"] == backend.STATUS_HELD
+    backend.apply_decision(messages, "m1", "reset")
+    assert messages[0]["status"] == backend.STATUS_PENDING
+
+
+def test_edit_approve_keeps_original_draft():
+    messages = [make_draft()]
+    assert backend.apply_decision(messages, "m1", "edit_approve", "수정한 답변입니다.") is True
+    assert messages[0]["content"] == "수정한 답변입니다."
+    assert messages[0]["original"] == "수령 후 7일 안에 신청할 수 있습니다."
+    assert messages[0]["edited"] is True
+    assert messages[0]["status"] == backend.STATUS_APPROVED
+
+
+def test_edit_approve_with_unchanged_text_is_not_marked_edited():
+    messages = [make_draft()]
+    backend.apply_decision(messages, "m1", "edit_approve", "수령 후 7일 안에 신청할 수 있습니다.")
+    assert messages[0]["edited"] is False and messages[0]["status"] == backend.STATUS_APPROVED
+
+
+def test_edit_approve_rejects_empty_text():
+    messages = [make_draft()]
+    assert backend.apply_decision(messages, "m1", "edit_approve", "   ") is False
+    assert messages[0]["status"] == backend.STATUS_PENDING
+
+
+def test_decision_ignores_unknown_id_and_action():
+    messages = [make_draft()]
+    assert backend.apply_decision(messages, "없는id", "approve") is False
+    assert backend.apply_decision(messages, "m1", "발송") is False
+    assert messages[0]["status"] == backend.STATUS_PENDING
+
+
+def test_status_counts_and_adoption_rate():
+    a, b, c = make_draft(), make_draft(), make_draft()
+    a["id"], b["id"], c["id"] = "a", "b", "c"
+    messages = [a, b, c]
+    assert backend.adoption_rate(messages) is None  # 아직 결정된 건이 없다
+    backend.apply_decision(messages, "a", "approve")
+    backend.apply_decision(messages, "b", "edit_approve", "다르게 고친 답변")
+    backend.apply_decision(messages, "c", "hold")
+    assert backend.count_status(messages) == {"대기": 0, "승인": 2, "이관": 0, "보류": 1}
+    assert backend.adoption_rate(messages) == 0.5  # 승인 2건 중 수정 없이 승인 1건
+
+
+def test_csv_includes_status_and_edit_flag():
+    messages = [make_draft()]
+    backend.apply_decision(messages, "m1", "edit_approve", "고친 답변")
+    csv_text = backend.to_csv(messages).decode("utf-8-sig")
+    assert "처리 상태" in csv_text and "승인" in csv_text and "수정됨" in csv_text
+
+
+# ══ 앱: 승인 버튼을 실제로 눌러 본다
+def _buttons(at, text):
+    return [b for b in at.button if text in b.label]
+
+
+def test_app_approve_button_changes_status():
+    at = AppTest.from_file(APP_PATH, default_timeout=30).run()
+    at.chat_input[0].set_value("환불하고 싶어요").run()
+    assert at.session_state.messages[1]["status"] == backend.STATUS_PENDING
+    _buttons(at, "✅ 승인")[0].click().run()
+    assert not at.exception
+    assert at.session_state.messages[1]["status"] == backend.STATUS_APPROVED
+    assert _buttons(at, "✅ 승인") == []          # 승인 뒤에는 승인 버튼이 사라지고
+    assert _buttons(at, "되돌리기") != []          # 되돌리기가 나타난다
+
+
+def test_app_escalated_draft_has_escalation_button_and_hold():
+    at = AppTest.from_file(APP_PATH, default_timeout=30).run()
+    at.chat_input[0].set_value("소비자원에 신고할 거예요").run()
+    assert _buttons(at, "✅ 승인") == []
+    _buttons(at, "담당자에게 이관")[0].click().run()
+    assert at.session_state.messages[1]["status"] == backend.STATUS_ESCALATED
+
+
+def test_app_edit_and_approve_flow():
+    at = AppTest.from_file(APP_PATH, default_timeout=30).run()
+    at.chat_input[0].set_value("환불하고 싶어요").run()
+    at.text_area[0].set_value("수령 후 7일 안에 마이페이지에서 신청해 주세요. 불편을 드려 죄송합니다.").run()
+    _buttons(at, "수정 저장 후 승인")[0].click().run()
+    draft = at.session_state.messages[1]
+    assert draft["edited"] is True and draft["status"] == backend.STATUS_APPROVED
+    assert draft["content"].endswith("죄송합니다.")
+
+
+def test_app_hold_then_reset():
+    at = AppTest.from_file(APP_PATH, default_timeout=30).run()
+    at.chat_input[0].set_value("환불하고 싶어요").run()
+    _buttons(at, "보류")[0].click().run()
+    assert at.session_state.messages[1]["status"] == backend.STATUS_HELD
+    _buttons(at, "되돌리기")[0].click().run()
+    assert at.session_state.messages[1]["status"] == backend.STATUS_PENDING
+
+
+def test_app_shows_accuracy_panel():
+    at = AppTest.from_file(APP_PATH, default_timeout=30).run()
+    assert not at.exception
+    labels = [m.label for m in at.metric]
+    assert "분류 정확도" in labels and "초안 채택률 (수정 없이 승인)" in labels

@@ -14,7 +14,7 @@ import time
 # ── ① 의도 사전 (위에 있는 분류가 먼저 검사됨: 민감한 환불을 우선)
 INTENTS = {
     "환불": ["환불", "반품", "돈 돌려"],
-    "교환": ["교환", "사이즈", "바꿔", "바꾸", "불량", "파손", "깨져", "고장", "찢어", "하자", "오배송", "잘못 왔"],
+    "교환": ["교환", "사이즈", "바꿔", "바꾸", "불량", "파손", "깨져", "고장", "찢어", "하자", "오배송", "잘못 왔", "다른 상품"],
     "배송": ["배송", "택배", "도착", "언제 와", "안 왔", "송장", "출고"],
 }
 
@@ -46,7 +46,7 @@ PAYMENT_WORDS = ["결제 취소", "결제취소", "카드 취소", "카드취소
 # 강한 불만 표현: 사과를 먼저 하고 상담원이 확인한다
 ANGRY_WORDS = ["화가", "화나", "짜증", "최악", "어이없", "황당", "열받", "불친절", "답답"]
 # 상품 불량·파손: 사진 확인이 필요하다
-DEFECT_WORDS = ["불량", "파손", "깨져", "고장", "찢어", "하자", "오배송", "잘못 왔"]
+DEFECT_WORDS = ["불량", "파손", "깨져", "고장", "찢어", "하자", "오배송", "잘못 왔", "다른 상품"]
 
 ESCALATIONS = [
     (LEGAL_WORDS, "법률·분쟁성 문의는 자동으로 답변하지 않고 담당자에게 바로 전달합니다. 접수되었으며 담당자가 확인 후 연락드리겠습니다.", "이관 기준: 법률·분쟁"),
@@ -85,6 +85,9 @@ def preprocess(text: str) -> str:
 
 def classify(text: str) -> str:
     """의도 분류: 배송·환불·교환·기타 중 하나를 돌려준다."""
+    # "배송지를 바꾸고 싶어요"의 '바꾸'가 교환으로 오분류되지 않게 한다 (환불 키워드가 있으면 환불 우선)
+    if "배송지" in text and not any(word in text for word in INTENTS["환불"]):
+        return "배송"
     for intent, words in INTENTS.items():
         if any(word in text for word in words):
             return intent
@@ -114,6 +117,14 @@ def generate(intent: str, text: str) -> dict:
     for words, answer, source in ESCALATIONS:
         if _has(text, words):
             return {"answer": answer, "source": source, "escalate": True}
+
+    # 1-2) 배송지 변경: 이미 출고됐을 수 있어 출고 여부 확인이 필요하다
+    if "배송지" in text and _has(text, ["변경", "바꾸", "바꿔", "수정"]):
+        return {
+            "answer": "배송지 변경은 출고 여부 확인이 필요해 자동으로 처리하지 않습니다. 담당자가 확인 후 안내드리겠습니다.",
+            "source": "이관 기준: 배송지 변경",
+            "escalate": True,
+        }
 
     # 2) 근거 규정이 없는 문의
     if intent not in TEMPLATES:
