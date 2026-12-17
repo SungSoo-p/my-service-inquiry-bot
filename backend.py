@@ -13,7 +13,7 @@ from concurrent.futures import ThreadPoolExecutor
 import eval_cases
 import mock_ai
 
-CATEGORIES = ["배송", "환불", "교환", "기타"]
+CATEGORIES = ["배송", "환불", "교환", "주문취소", "상품", "결제", "계정", "기타"]
 MASK = "***"
 MAX_LENGTH = 500            # 문의 길이 제한 (AI 비용·오입력 방지)
 AI_TIMEOUT_SECONDS = 5      # 이 시간 안에 답이 안 오면 오류 안내를 보여 준다
@@ -184,6 +184,14 @@ def evaluate_accuracy(cases=None) -> dict:
             r for r in rows
             if r["predicted"] != r["expected"] or r["predicted_escalate"] != r["expected_escalate"]
         ],
+    }
+
+
+def evaluate_all() -> dict:
+    """기본 테스트 문의와, 사전을 만들 때 보지 않은 '새 표현' 문의를 각각 측정한다."""
+    return {
+        "basic": evaluate_accuracy(eval_cases.CASES),
+        "hard": evaluate_accuracy(eval_cases.HARD_CASES),
     }
 
 

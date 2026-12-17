@@ -10,6 +10,7 @@ import pytest
 from streamlit.testing.v1 import AppTest
 
 import backend
+import eval_cases
 import mock_ai
 
 APP_PATH = str(Path(__file__).resolve().parent.parent / "app.py")
@@ -236,7 +237,7 @@ def test_count_and_csv():
         {"role": "assistant", "content": "수령 후 7일...", "category": "환불", "source": "환불 정책 1조", "escalate": False},
         {"role": "assistant", "content": "죄송합니다", "category": "배송", "source": "배송 정책 2조", "escalate": True},
     ]
-    assert backend.count_by_category(messages) == {"배송": 1, "환불": 1, "교환": 0, "기타": 0}
+    assert backend.count_by_category(messages) == {**{c: 0 for c in backend.CATEGORIES}, "배송": 1, "환불": 1}
     assert backend.count_escalated(messages) == 1
     csv_text = backend.to_csv(messages).decode("utf-8-sig")
     assert "환불 정책 1조" in csv_text and "필요" in csv_text
@@ -418,3 +419,93 @@ def test_app_shows_accuracy_panel():
     assert not at.exception
     labels = [m.label for m in at.metric]
     assert "분류 정확도" in labels and "초안 채택률 (수정 없이 승인)" in labels
+
+
+# ══ 자주 들어오는 문의 유형 (주문취소·상품·결제·계정)
+@pytest.mark.parametrize("text, category, escalate", [
+    ("주문 취소하고 싶어요", "주문취소", False),
+    ("주문한 상품 옵션을 바꾸고 싶어요", "주문취소", False),
+    ("이 상품 재입고 되나요?", "상품", False),
+    ("사이즈 추천해 주세요", "상품", False),
+    ("영수증 발급해 주세요", "결제", False),
+    ("쿠폰은 어떻게 쓰나요?", "결제", False),
+    ("결제가 계속 실패해요", "결제", True),
+    ("비밀번호 찾기는 어떻게 해요?", "계정", False),
+    ("회원가입 인증 문자가 안 와요", "계정", False),   # '안 와요'가 배송으로 가지 않는다
+    ("회원 탈퇴하고 싶어요", "계정", True),
+])
+def test_common_inquiry_types(text, category, escalate):
+    result = handle(text)
+    assert result["category"] == category
+    assert result["escalate"] is escalate
+
+
+def test_each_new_category_has_a_policy_source():
+    for text in ["주문 취소하고 싶어요", "이 상품 재입고 되나요?", "쿠폰은 어떻게 쓰나요?", "로그인이 안 돼요"]:
+        assert handle(text)["source"] != ""
+
+
+# ══ 세부 답변 (같은 분류 안에서 문의가 구체적일 때)
+@pytest.mark.parametrize("text, keyword", [
+    ("제주도인데 배송비가 더 붙나요?", "추가 배송비"),
+    ("무료배송 기준이 얼마예요?", "5만 원 이상"),
+    ("반품 배송비는 누가 내나요?", "왕복 배송비"),
+    ("환불이 아직도 안 들어왔어요", "영업일 기준 3~5일"),
+    ("이미 출고됐는데 주문 취소되나요?", "취소할 수 없습니다"),
+    ("품절된 상품 다시 들어오나요?", "재입고 알림"),
+    ("세금계산서 발행 가능한가요?", "세금계산서"),
+    ("비밀번호 찾기는 어떻게 해요?", "비밀번호 찾기"),
+    ("비번이 기억 안 나요", "비밀번호 찾기"),
+])
+def test_subtopic_answers(text, keyword):
+    assert keyword in handle(text)["answer"]
+
+
+def test_not_yet_shipped_cancel_gets_default_answer():
+    # '출고 전'은 이미 출고된 경우가 아니다
+    assert "직접 취소" in handle("아직 출고 전인데 취소할 수 있나요?")["answer"]
+
+
+def test_delay_overrides_subtopic():
+    result = handle("제주도인데 배송 시킨 지 5일 지났어요")
+    assert result["escalate"] is True and "상담원 확인이 필요" in result["answer"]
+
+
+# ══ 우선 표현: 키워드 충돌 방지
+def test_card_payment_cancel_is_payment_not_order_cancel():
+    result = handle("카드 결제 취소해 주세요")
+    assert result["category"] == "결제" and result["escalate"] is True
+
+
+def test_refund_keyword_wins_over_priority_phrase():
+    assert mock_ai.classify("환불해 주세요. 카드 취소로 처리되나요?") == "환불"
+
+
+def test_size_question_is_not_exchange():
+    assert mock_ai.classify("사이즈 추천해 주세요") == "상품"
+    assert mock_ai.classify("사이즈가 안 맞아서 교환할게요") == "교환"
+
+
+# ══ 배송 사고
+@pytest.mark.parametrize("text", ["배송 완료라고 뜨는데 물건이 없어요", "택배가 분실된 것 같아요"])
+def test_delivery_accident_is_escalated(text):
+    result = handle(text)
+    assert result["category"] == "배송"
+    assert result["escalate"] is True
+    assert result["source"] == "이관 기준: 배송 사고"
+
+
+# ══ 정확도: 새 표현 세트는 정직하게 따로 측정하고, 모르면 안전하게 이관한다
+def test_hard_set_is_reported_separately():
+    report = backend.evaluate_all()
+    assert report["basic"]["total"] == len(eval_cases.CASES)
+    assert report["hard"]["total"] == len(eval_cases.HARD_CASES)
+    assert report["hard"]["total"] >= 10
+
+
+def test_unrecognised_inquiries_always_escalate():
+    # 분류하지 못해 '기타'가 된 문의는 항상 상담원에게 넘어간다 (틀려도 안전한 방향)
+    for text, _, _ in eval_cases.CASES + eval_cases.HARD_CASES:
+        result = mock_ai.ask(backend.mask_pii(text), delay=0)
+        if result["intent"] == "기타":
+            assert result["escalate"] is True, text

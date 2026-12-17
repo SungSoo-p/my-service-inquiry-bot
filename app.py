@@ -27,8 +27,8 @@ def decide(message_id: str, action: str, text_key: str = "") -> None:
 
 @st.cache_data
 def load_accuracy() -> dict:
-    """정답이 있는 테스트 문의로 분류 정확도를 한 번만 측정한다."""
-    return backend.evaluate_accuracy()
+    """정답이 있는 테스트 문의로 분류 정확도를 한 번만 측정한다 (기본 세트 + 새 표현 세트)."""
+    return backend.evaluate_all()
 
 
 # ── 입력창: 화면 맨 아래에 자동으로 붙음. 먼저 처리해야 이번 입력이 바로 화면에 반영된다.
@@ -83,17 +83,21 @@ with st.sidebar:
     st.metric("이관 필요 문의", f"{backend.count_escalated(messages)}건")
 
     accuracy = load_accuracy()
-    with st.expander(f"📊 분류 정확도 (테스트 문의 {accuracy['total']}건)"):
-        st.metric("분류 정확도", f"{accuracy['intent_accuracy']:.0%}")
-        st.metric("이관 판단 정확도", f"{accuracy['escalate_accuracy']:.0%}")
-        goal_met = min(accuracy["intent_accuracy"], accuracy["escalate_accuracy"]) >= backend.TARGET_ACCURACY
+    basic, hard = accuracy["basic"], accuracy["hard"]
+    with st.expander(f"📊 분류 정확도 (테스트 문의 {basic['total'] + hard['total']}건)"):
+        st.markdown(f"**기본 테스트 {basic['total']}건**")
+        st.metric("분류 정확도", f"{basic['intent_accuracy']:.0%}")
+        st.metric("이관 판단 정확도", f"{basic['escalate_accuracy']:.0%}")
+        goal_met = min(basic["intent_accuracy"], basic["escalate_accuracy"]) >= backend.TARGET_ACCURACY
         st.caption(f"목표 {backend.TARGET_ACCURACY:.0%} 이상 → {'✅ 달성' if goal_met else '❌ 미달'}")
-        for category, stat in accuracy["per_intent"].items():
+        for category, stat in basic["per_intent"].items():
             st.caption(f"{category}: {stat['correct']}/{stat['total']}건 정답")
-        if accuracy["wrong"]:
-            st.caption("틀린 문의")
-            for row in accuracy["wrong"]:
-                st.caption(f"· {row['text']} → {row['predicted']} (정답 {row['expected']})")
+
+        st.markdown(f"**새 표현 테스트 {hard['total']}건** (사전에 없던 말투)")
+        st.metric("분류 정확도 (새 표현)", f"{hard['intent_accuracy']:.0%}")
+        st.caption("키워드 규칙은 처음 보는 말투에 약합니다. 못 알아듣는 문의는 '기타'로 분류돼 상담원에게 넘어갑니다.")
+        for row in hard["wrong"]:
+            st.caption(f"· {row['text']} → {row['predicted']} (정답 {row['expected']})")
 
     st.download_button(
         "대화 기록 CSV 다운로드",
